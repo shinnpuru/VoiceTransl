@@ -18,6 +18,7 @@ from app import (
     _list_crispasr_aligners,
     _list_crispasr_backends,
     _list_crispasr_models,
+    _recommended_backend_for_model,
 )
 sys.stdout = _ORIGINAL_STDOUT
 sys.stderr = _ORIGINAL_STDERR
@@ -43,6 +44,42 @@ class CrispASRWorkflowTest(unittest.TestCase):
         self.assertIn("qwen3-1.7b", _list_crispasr_backends())
         self.assertNotIn(NO_TRANSCRIPTION, models)
         self.assertNotIn(NO_TRANSLATION, TRANSLATOR_SUPPORTED)
+
+    def test_haas_model_maps_to_haas_backend(self):
+        self.assertEqual(
+            _recommended_backend_for_model("haas-ja-v1.0-f16.gguf"), "haas"
+        )
+        self.assertEqual(
+            _recommended_backend_for_model("qwen3-asr-1.7b-ja-anime-q8_0.gguf"),
+            "qwen3-1.7b",
+        )
+        self.assertIsNone(_recommended_backend_for_model("custom-model.gguf"))
+        self.assertIn("haas", _list_crispasr_backends())
+
+    def test_haas_model_command_uses_haas_backend(self):
+        # 不依赖源码树里的可执行文件/模型：在临时目录放 stub crispasr.exe 与对齐文件
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            try:
+                os.chdir(temp_dir)
+                fake_dir = Path(temp_dir) / "crispasr"
+                fake_dir.mkdir()
+                (fake_dir / ("crispasr.exe" if os.name == "nt" else "crispasr")).write_bytes(b"stub")
+                (fake_dir / "qwen3-forced-aligner-0.6b-f16.gguf").write_bytes(b"stub")
+                command = _build_crispasr_command(
+                    ROOT / "input.wav",
+                    ROOT / "transcript",
+                    "haas-ja-v1.0-f16.gguf",
+                    "ja",
+                    PARAM_FILE.read_text(encoding="utf-8").strip(),
+                    aligner_file="qwen3-forced-aligner-0.6b-f16.gguf",
+                )
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(command[command.index("--backend") + 1], "haas")
+        self.assertTrue(
+            command[command.index("--model") + 1].endswith("haas-ja-v1.0-f16.gguf")
+        )
 
     def test_split_output_options_compose_the_pipeline_format(self):
         self.assertEqual(_compose_output_format("双语", "SRT", True), "双语SRT")

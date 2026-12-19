@@ -1,4 +1,5 @@
 import sys, os
+import hashlib
 
 _FROZEN = hasattr(sys, '_MEIPASS')
 os.chdir(sys._MEIPASS) if _FROZEN else os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -9,6 +10,87 @@ import shutil
 import shlex
 import socket
 import tempfile
+
+# 单实例运行：默认同一安装目录只允许一个 VoiceTransl 进程；gui_settings.yaml 里
+# allow_multi_instance 为 true 时放开（多开）。Windows 用命名互斥体，进程退出即释放。
+SINGLE_INSTANCE_SETTING_KEY = 'allow_multi_instance'
+_SINGLE_INSTANCE_MUTEX_PREFIX = 'Local\\VoiceTransl_SingleInstance_'
+_single_instance_mutex_handle = None
+
+
+def _read_gui_setting(name, default=None):
+    """只读 gui_settings.yaml 里的单个值；启动早期（QApplication 之前）也要能用。"""
+    try:
+        if os.path.exists('gui_settings.yaml'):
+            with open('gui_settings.yaml', 'r', encoding='utf-8') as f:
+                settings = yaml.safe_load(f) or {}
+            if isinstance(settings, dict):
+                return settings.get(name, default)
+    except Exception:
+        pass
+    return default
+
+
+def _multi_instance_allowed() -> bool:
+    """默认只允许运行一个实例；只有明确勾选 allow_multi_instance=true 才允许多开。"""
+    return _read_gui_setting(SINGLE_INSTANCE_SETTING_KEY, False) is True
+
+
+def _single_instance_mutex_name(base_dir=None) -> str:
+    """按程序目录区分锁：同一安装目录默认只跑一个，不同目录/副本互不影响。"""
+    base = os.path.abspath(base_dir or os.getcwd())
+    digest = hashlib.sha1(base.lower().encode('utf-8')).hexdigest()[:16]
+    return f'{_SINGLE_INSTANCE_MUTEX_PREFIX}{digest}'
+
+
+def _try_acquire_single_instance(mutex_name=None):
+    """尝试获取单实例锁。
+
+    成功返回互斥体句柄（调用方需保持到进程结束）；已被其他进程占用返回 None。
+    非 Windows 平台没有这个约束，直接返回 True。
+    """
+    global _single_instance_mutex_handle
+    if os.name != 'nt':
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    name = mutex_name or _single_instance_mutex_name()
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    ERROR_ALREADY_EXISTS = 183
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        # 创建失败（极端情况）时不拦用户，避免程序打不开
+        return True
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None
+    _single_instance_mutex_handle = handle
+    return handle
+
+
+def _close_single_instance_handle(handle) -> None:
+    """释放互斥体句柄（正常运行时由进程退出自动释放，测试/异常清理用）。"""
+    global _single_instance_mutex_handle
+    if os.name != 'nt' or handle in (None, True):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    if handle == _single_instance_mutex_handle:
+        _single_instance_mutex_handle = None
+
 
 def _resolve_ffmpeg() -> tuple[str, str]:
     """解析 ffmpeg/ffprobe 路径"""
@@ -40,7 +122,8 @@ from PyQt5.QtCore import Qt, QThread, QObject, pyqtSignal, QTimer, QDateTime, QS
 from PyQt5.QtWidgets import (
     QApplication, QVBoxLayout, QFileDialog, QFrame, QSystemTrayIcon, QMenu,
     QAction, QHBoxLayout, QCheckBox, QDialog, QLabel, QWidget, QLayout,
-    QStackedWidget,
+    QStackedWidget, QScrollArea, QSizePolicy, QMessageBox, QProgressDialog,
+    QGridLayout,
 )
 from qfluentwidgets import PushButton as QPushButton, TextEdit as QTextEdit, LineEdit as QLineEdit, ComboBox as QComboBox, Slider as QSlider, PlainTextEdit as QPlainTextEdit, SplashScreen, SpinBox as QSpinBox
 from qfluentwidgets import (
@@ -68,13 +151,324 @@ from bilibili_dl.bilibili_dl.downloader import download
 from bilibili_dl.bilibili_dl.utils import send_request
 from bilibili_dl.bilibili_dl.constants import URL_VIDEO_INFO
 from pathlib import Path
-from input_utils import normalize_input, is_remote_input, native_model_path
+from input_utils import (
+    normalize_input, is_remote_input, native_model_path,
+    decode_stream_line, decode_text, rewrite_as_utf8,
+)
 from network_utils import is_loopback_endpoint, model_request
 from GalTransl.Thinking import thinking_body
+from haas_compat import ensure_crispasr_compatible_model
 
 
 NO_TRANSCRIPTION = '不进行听写'
 NO_TRANSLATION = '不进行翻译'
+
+
+# CrispASR 的 VAD 权重不在源码仓库里，上游行为是运行时从 HuggingFace 拉取；
+# 拉不到就直接 exit(1)。发行包虽然内置了一份，但用户自行更新 crispasr 目录、
+# 或者从源码构建时仍然会缺。这里保持上游语义并补上国内可达的下载源。
+VAD_MODEL_NAME = 'firered-vad.gguf'
+VAD_MODEL_MIN_BYTES = 128 * 1024
+VAD_MODEL_SOURCES = (
+    'https://hf-mirror.com/cstr/firered-vad-GGUF/resolve/main/firered-vad.gguf?download=true',
+    'https://huggingface.co/cstr/firered-vad-GGUF/resolve/main/firered-vad.gguf?download=true',
+)
+
+
+def vad_model_path() -> Path:
+    """CrispASR 通过 ``--cache-dir crispasr/cache`` 查找 VAD 权重。"""
+    return (Path('crispasr') / 'cache' / VAD_MODEL_NAME).resolve()
+
+
+def vad_model_present() -> bool:
+    path = vad_model_path()
+    try:
+        return path.is_file() and path.stat().st_size >= VAD_MODEL_MIN_BYTES
+    except OSError:
+        return False
+
+
+def _download_to(url: str, dest: Path, on_progress=None, timeout=30, use_proxy=True):
+    """下载到 dest，先写 .part 再原子替换，避免留下半个模型文件。
+
+    use_proxy=False 时强制直连：国内镜像（hf-mirror）在挂着系统代理的环境里
+    往往握手超时，直连反而正常。
+    """
+    import urllib.request
+
+    if use_proxy:
+        opener = urllib.request.build_opener()
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    tmp = dest.with_suffix(dest.suffix + '.part')
+    request = urllib.request.Request(url, headers={'User-Agent': 'VoiceTransl'})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            total = int(response.headers.get('Content-Length') or 0)
+            done = 0
+            with open(tmp, 'wb') as handle:
+                while True:
+                    chunk = response.read(1024 * 256)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    done += len(chunk)
+                    if on_progress:
+                        on_progress(done, total)
+        if tmp.stat().st_size < VAD_MODEL_MIN_BYTES:
+            size = tmp.stat().st_size
+            tmp.unlink(missing_ok=True)
+            raise IOError(f'downloaded file is too small ({size} bytes)')
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _vad_download_attempts():
+    """生成 (url, use_proxy) 尝试序列。
+
+    国内镜像优先直连，官方 HF 优先进代理；每条 URL 两种方式都会试到。
+    """
+    override = (os.environ.get('VOICETRANSL_VAD_URL') or '').strip()
+    urls = ([override] if override else []) + list(VAD_MODEL_SOURCES)
+    attempts = []
+    for url in urls:
+        mirror = 'hf-mirror' in url
+        attempts.append((url, not mirror))
+        attempts.append((url, mirror))
+    return attempts
+
+
+def ensure_vad_model(emit_status=None, on_progress=None) -> Path:
+    """确保 crispasr/cache/firered-vad.gguf 存在，缺失时自动下载。
+
+    返回模型路径；全部下载源都失败时抛出 RuntimeError（带上手动下载地址），
+    而不是让 CrispASR 静默退出。
+    """
+    path = vad_model_path()
+    if vad_model_present():
+        return path
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    attempts = _vad_download_attempts()
+
+    errors = []
+    for index, (url, use_proxy) in enumerate(attempts, start=1):
+        host = url.split('/')[2] if '://' in url else url
+        label = f"{host}（{'代理' if use_proxy else '直连'}）"
+        if emit_status:
+            emit_status(_('vad_download_start', host=label, index=index, total=len(attempts)))
+        try:
+            _download_to(url, path, on_progress=on_progress, use_proxy=use_proxy)
+        except Exception as exc:  # 网络、TLS、磁盘错误都走下一个源
+            errors.append(f'{label}: {exc}')
+            if emit_status:
+                emit_status(_('vad_download_source_failed', host=label, error=exc))
+            continue
+        if emit_status:
+            emit_status(_('vad_download_done', path=path))
+        return path
+
+    raise RuntimeError(
+        _('vad_download_failed',
+          path=path,
+          sources='\n'.join(VAD_MODEL_SOURCES),
+          errors='; '.join(errors))
+    )
+
+
+# ---------------------------------------------------------------------------
+# 本地模型目录：默认组合 + 国内可直连的下载源（hf-mirror 优先，官方 HF 兜底）
+# ---------------------------------------------------------------------------
+MODEL_BASE_URLS = (
+    'https://hf-mirror.com/{repo}/resolve/main/{file}',
+    'https://huggingface.co/{repo}/resolve/main/{file}',
+)
+
+# bytes 与官网大小逐一对过；min_vram_mb 是「能装下」的整卡显存门槛（含桌面占用余量）
+MODEL_CATALOG = {
+    'sakura-q6k': {
+        'file': 'sakura-14b-qwen3-v1.5-q6k.gguf',
+        'dir': 'llama',
+        'repo': 'SakuraLLM/Sakura-14B-Qwen3-v1.5-GGUF',
+        'bytes': 12121937120,
+        'min_vram_mb': 16000,
+    },
+    'sakura-iq4xs': {
+        'file': 'sakura-14b-qwen3-v1.5-iq4xs.gguf',
+        'dir': 'llama',
+        'repo': 'SakuraLLM/Sakura-14B-Qwen3-v1.5-GGUF',
+        'bytes': 8180361440,
+        'min_vram_mb': 11000,
+    },
+    'asr-q8': {
+        'file': 'qwen3-asr-1.7b-ja-anime-q8_0.gguf',
+        'dir': 'crispasr',
+        'repo': 'cstr/qwen3-asr-1.7b-ja-anime-GGUF',
+        'bytes': 2506725376,
+        'min_vram_mb': 13000,
+    },
+    'asr-q4': {
+        'file': 'qwen3-asr-1.7b-ja-anime-q4_k.gguf',
+        'dir': 'crispasr',
+        'repo': 'cstr/qwen3-asr-1.7b-ja-anime-GGUF',
+        'bytes': 1490917376,
+        'min_vram_mb': 0,
+    },
+    # Haas-ja-v1.0：600M 日文专用 FastConformer+KDA+TDT，经 parakeet 运行时执行，
+    # 需要 CrispASR >= v0.8.50（本安装版自带 0.8.60）。自带时间戳，不依赖对齐模型。
+    'asr-haas-f16': {
+        'file': 'haas-ja-v1.0-f16.gguf',
+        'dir': 'crispasr',
+        'repo': 'cstr/Haas-ja-v1.0-GGUF',
+        'bytes': 1232807488,
+        'min_vram_mb': 0,
+        # 国内可直连的 hf-mirror 地址（实测 200，Content-Length 与 bytes 一致）
+        'download_url': 'https://hf-mirror.com/cstr/Haas-ja-v1.0-GGUF/resolve/main/haas-ja-v1.0-f16.gguf',
+    },
+    'aligner-f16': {
+        'file': 'qwen3-forced-aligner-0.6b-f16.gguf',
+        'dir': 'crispasr',
+        'repo': 'cstr/qwen3-forced-aligner-0.6b-GGUF',
+        'bytes': 1841707200,
+        'min_vram_mb': 13000,
+    },
+    'aligner-q4': {
+        'file': 'qwen3-forced-aligner-0.6b-q4_k.gguf',
+        'dir': 'crispasr',
+        'repo': 'cstr/qwen3-forced-aligner-0.6b-GGUF',
+        'bytes': 529001216,
+        'min_vram_mb': 0,
+    },
+    'vad': {
+        'file': 'firered-vad.gguf',
+        'dir': 'crispasr/cache',
+        'repo': 'cstr/firered-vad-GGUF',
+        'bytes': 2357952,
+        'min_vram_mb': 0,
+    },
+}
+
+MODEL_LABELS = {
+    'sakura-q6k': ('Sakura 14B Qwen3 v1.5 · q6k（质量最高）', 12.1),
+    'sakura-iq4xs': ('Sakura 14B Qwen3 v1.5 · iq4xs（省显存）', 8.2),
+    'asr-q8': ('Qwen3-ASR 1.7B 日文动画 · q8_0', 2.5),
+    'asr-q4': ('Qwen3-ASR 1.7B 日文动画 · q4_k', 1.5),
+    'asr-haas-f16': ('Haas-ja-v1.0 日文专用 · f16', 1.2),
+    'aligner-f16': ('Qwen3 强制对齐 0.6B · f16', 1.8),
+    'aligner-q4': ('Qwen3 强制对齐 0.6B · q4_k', 0.5),
+    'vad': ('FireRed VAD 语音活动检测', 0.002),
+}
+
+
+def model_path(key: str) -> Path:
+    entry = MODEL_CATALOG[key]
+    return Path(entry['dir']) / entry['file']
+
+
+def model_present(key: str) -> bool:
+    try:
+        return model_path(key).stat().st_size >= 512 * 1024
+    except OSError:
+        return False
+
+
+def model_download_size_mb(keys) -> float:
+    return sum(MODEL_CATALOG[k]['bytes'] for k in keys) / (1024 * 1024)
+
+
+def recommend_local_models(total_vram_mb):
+    """按整卡显存给出「能跑」的本地模型组合；装不下返回 None。
+
+    实测（RTX 4080S 16 GB，2026-12-12）：
+      · Sakura q6k 权重 11.29 GB，实际占用约 15.0 GB → 需要整卡 ≥ 16 GB
+      · Sakura iq4xs 权重 7.62 GB，实际占用约 10.3 GB → 需要整卡 ≥ 11 GB
+      · 听写 + 对齐峰值能到 12.4 GB（长音频），小卡必须降量化并用分段
+    """
+    if not total_vram_mb:
+        return None
+    if total_vram_mb >= MODEL_CATALOG['sakura-q6k']['min_vram_mb']:
+        translation = 'sakura-q6k'
+    elif total_vram_mb >= MODEL_CATALOG['sakura-iq4xs']['min_vram_mb']:
+        translation = 'sakura-iq4xs'
+    else:
+        return None
+
+    # 听写统一推荐 Haas-ja-v1.0 f16：600M 日文专用、权重仅 1.2 GB，能跑本地翻译的卡都装得下，
+    # 不再按显存降级成 qwen3-asr q4/q8；强制对齐模型仍按显存选 f16/q4。
+    asr = 'asr-haas-f16'
+    aligner = 'aligner-f16' if total_vram_mb >= 13000 else 'aligner-q4'
+
+    return {
+        'translation': translation,
+        'asr': asr,
+        'aligner': aligner,
+        'vad': 'vad',
+    }
+
+
+def download_catalog_model(key: str, on_progress=None, timeout=60):
+    """按「镜像直连 → 镜像代理 → 官方代理 → 官方直连」的顺序下载一个模型。"""
+    entry = MODEL_CATALOG[key]
+    dest = model_path(key)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    errors = []
+    urls = []
+    if entry.get('download_url'):
+        urls.append(entry['download_url'])
+    for template in MODEL_BASE_URLS:
+        url = template.format(repo=entry['repo'], file=entry['file'])
+        if url not in urls:
+            urls.append(url)
+    for url in urls:
+        mirror = 'hf-mirror' in url
+        for use_proxy in ((False, True) if mirror else (True, False)):
+            try:
+                _download_to(url, dest, on_progress=on_progress, timeout=timeout,
+                             use_proxy=use_proxy)
+                # 断线/限速截断会留下「看起来存在」的半个文件，必须按预期字节数校验
+                expected = entry.get('bytes') or 0
+                got = dest.stat().st_size
+                if expected and abs(got - expected) > max(1024 * 1024, expected * 0.01):
+                    dest.unlink(missing_ok=True)
+                    raise IOError(f'size mismatch: got {got}, expected {expected}')
+                return dest
+            except Exception as exc:
+                errors.append(f"{url} ({'代理' if use_proxy else '直连'}): {exc}")
+    raise RuntimeError('; '.join(errors))
+
+
+class _LocalModelSetupThread(threading.Thread):
+    """后台按顺序下载缺失的本地模型，进度写进共享 dict 供 GUI 轮询。"""
+
+    def __init__(self, keys, state):
+        super().__init__(daemon=True, name='model-setup')
+        self.keys = list(keys)
+        self.state = state
+
+    def run(self):
+        for index, key in enumerate(self.keys):
+            self.state.update({
+                'phase': 'download', 'index': index, 'key': key,
+                'done': 0, 'total': MODEL_CATALOG[key]['bytes'],
+            })
+            try:
+                download_catalog_model(key, on_progress=self._progress)
+            except Exception as exc:
+                self.state.update({'phase': 'failed', 'error': str(exc)})
+                return
+        self.state.update({'phase': 'done', 'done': 1, 'total': 1})
+
+
+    def _progress(self, done, total):
+        self.state['done'] = done
+        self.state['total'] = total or MODEL_CATALOG[self.state['key']]['bytes']
 
 
 def _list_crispasr_models():
@@ -97,10 +491,43 @@ def _list_crispasr_aligners():
     )
 
 
+def _recommended_backend_for_model(model_file):
+    """根据 GGUF 文件名推断 CrispASR 后端，避免「模型与后端不匹配」直接崩溃退出。
+
+    CrispASR 对不匹配的组合不会温和报错（例如 qwen3 后端拿 haas 模型会 exit 139）。
+    Haas-ja-v1.0 走 parakeet 运行时，既可用显式别名 --backend haas，也可自动识别为
+    parakeet；这里统一给出 'haas'，让界面里选模型就自动切到对应后端。
+    """
+    name = Path(str(model_file or '')).name.lower()
+    if not name:
+        return None
+    if 'haas' in name:
+        return 'haas'
+    if 'qwen3-asr' in name:
+        return 'qwen3-1.7b'
+    if 'whisper' in name:
+        return 'whisper'
+    if 'parakeet' in name:
+        return 'parakeet'
+    if 'canary' in name:
+        return 'canary'
+    if 'cohere' in name:
+        return 'cohere'
+    if 'granite' in name:
+        return 'granite'
+    if 'voxtral4b' in name:
+        return 'voxtral4b'
+    if 'voxtral' in name:
+        return 'voxtral'
+    if 'mega-asr' in name:
+        return 'mega-asr'
+    return None
+
+
 def _list_crispasr_backends():
     """Return speech-recognition backends advertised by the local binary."""
     fallback = [
-        'whisper', 'parakeet', 'canary', 'cohere', 'qwen3', 'qwen3-1.7b',
+        'whisper', 'parakeet', 'haas', 'canary', 'cohere', 'qwen3', 'qwen3-1.7b',
         'mega-asr', 'voxtral', 'voxtral4b', 'granite',
     ]
     crispasr_dir = Path('crispasr').resolve()
@@ -134,6 +561,11 @@ def _list_crispasr_backends():
                 caps.intersection(non_asr_caps) and not caps.intersection({'timestamps-ctc', 'word-timestamps'})
             ):
                 backends.append(name)
+        # Haas-ja 在 v0.8.50+ 走 parakeet 运行时的别名叫法，--list-backends-json
+        # 不会单列它（实测 0.8.60 只广告 parakeet/qwen3-1.7b 等），但 --backend haas
+        # 可用且是官方文档推荐写法，这里补进下拉框。
+        if 'haas' not in backends:
+            backends.append('haas')
         if backends:
             return list(dict.fromkeys(backends))
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
@@ -181,6 +613,12 @@ def _build_crispasr_command(
     model_path = Path(model_file)
     if not model_path.is_absolute():
         model_path = crispasr_dir / model_path
+    # Haas-ja-v1.5 官方 GGUF 是上游 haas-gguf 布局，CrispASR 0.8.60 的 parakeet 运行时
+    # 不认（报 no supported transducer predictor）。这里按需转换成兼容布局并缓存，
+    # v1.0 模型与已是 CrispASR 布局的文件原样返回。
+    model_path = Path(ensure_crispasr_compatible_model(
+        model_path, log=lambda message: print(f'[INFO] {message}', flush=True),
+    ))
 
     if aligner_file:
         aligner_path = Path(aligner_file)
@@ -194,7 +632,9 @@ def _build_crispasr_command(
     if not aligner_path.is_file():
         raise FileNotFoundError(f'CrispASR aligner model not found: {aligner_path}')
 
-    selected_backend = str(backend or 'qwen3-1.7b').strip() or 'qwen3-1.7b'
+    selected_backend = str(backend or '').strip()
+    if not selected_backend:
+        selected_backend = _recommended_backend_for_model(model_file) or 'qwen3-1.7b'
     replacements = {
         '$crispasr_executable': str(executable),
         '$model_file': str(model_path.resolve()),
@@ -233,6 +673,10 @@ def _build_crispasr_command(
         cache_dir = crispasr_dir / 'cache'
         cache_dir.mkdir(parents=True, exist_ok=True)
         command.extend(['--cache-dir', str(cache_dir)])
+    # 带进度输出：CrispASR 会打印 "progress =  42% (10/24 slices)"，
+    # 界面靠它把跑马灯换成真实百分比（参数模板里已经写了就不重复加）。
+    if '--print-progress' not in command and '-pp' not in command:
+        command.append('--print-progress')
     path_options = {'--model', '-m', '--aligner-model', '-am', '--file', '-f',
                     '--output-file', '-of', '--cache-dir', '--vad-model', '-vm'}
     command[0] = native_model_path(command[0])
@@ -401,6 +845,10 @@ class UIMessageQueue:
 
     def __init__(self, log_path: str = 'log.log'):
         self._queue: queue.Queue = queue.Queue(maxsize=self._MAX_SIZE)
+        # 进度事件单独放一条无上限的队列：日志队列满了会丢最旧的，
+        # stop() 里的 drain_all() 又会把日志队列清空，进度事件（尤其是「取消」）
+        # 因此会被吞掉，界面就停在原处不动。分开之后两者互不影响。
+        self._progress_queue: queue.Queue = queue.Queue()
         self._log_path = log_path
         self._file_lock = threading.Lock()
         self._completion_flag = threading.Event()
@@ -411,9 +859,19 @@ class UIMessageQueue:
         满时丢弃最旧消息（FIFO），避免 OOM。
         同时写入日志文件（自动剥离 ANSI 码）。
         """
-        # 写入日志文件
+        self._enqueue(target, text, persist=True)
+
+    def put_progress(self, **payload) -> None:
+        """任务进度事件（不写日志文件，也不会被日志队列的丢弃/清空影响）。"""
+        payload.setdefault('ev', 'task_state')
+        try:
+            self._progress_queue.put_nowait(json.dumps(payload, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _enqueue(self, target: str, text: str, persist: bool) -> None:
         cleaned = _strip_ansi(text)
-        if cleaned.strip():
+        if persist and cleaned.strip():
             with self._file_lock:
                 try:
                     with open(self._log_path, 'a', encoding='utf-8', errors='replace') as f:
@@ -445,6 +903,20 @@ class UIMessageQueue:
             except queue.Empty:
                 break
         return entries
+
+    def drain_progress(self) -> list[dict]:
+        """取出全部进度事件。与 drain() 分开：drain_all() 只清日志队列，不能吞掉进度。"""
+        items: list[dict] = []
+        while True:
+            try:
+                raw = self._progress_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                items.append(json.loads(raw))
+            except (ValueError, TypeError):
+                continue
+        return items
 
     def drain_all(self, timeout: float | None = None) -> list[tuple[str, str]]:
         """阻塞式排空队列，直到连续 N 次空返回或超时。
@@ -517,19 +989,20 @@ def _clean_control_chars(text: str) -> str:
 
 
 def _decode_subprocess_line(data: bytes) -> str:
-    """按 UTF-8→GBK→latin-1 顺序尝试解码子进程输出字节。"""
-    for enc in ('utf-8', 'gbk', 'latin-1'):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return data.decode('utf-8', errors='replace')
+    """解码子进程输出字节。
+
+    旧实现按 UTF-8→GBK→latin-1 试探，latin-1 永远不会失败，所以只要某行
+    正好被管道缓冲区切断在字符中间，整行就会被当成 latin-1 解成 "ã?ã?«"
+    这样的乱码。现在先修掉行尾残缺字节再谈回退，GBK 只在中国式子进程里命中。
+    """
+    return decode_stream_line(data)
 
 
-def _stream_proc_to_queue(proc, msg_queue, label=None):
+def _stream_proc_to_queue(proc, msg_queue, label=None, on_line=None):
     """后台线程目标：将子进程 stdout/stderr 流式转发到统一消息队列（target='detail'）。
 
     读取二进制并解码、剥离 ANSI/控制字符后入队（同时写入日志文件）。
+    ``on_line(line) -> bool`` 返回 True 表示这行已被消费（例如解析成了进度），不再入队。
     进程结束后自动关闭管道。
     """
     stream = proc.stdout
@@ -542,6 +1015,12 @@ def _stream_proc_to_queue(proc, msg_queue, label=None):
                 break
             line = _decode_subprocess_line(raw)
             line = _clean_control_chars(_strip_ansi(line.rstrip('\n\r')))
+            if on_line is not None:
+                try:
+                    if on_line(line):
+                        continue
+                except Exception:
+                    pass
             if line.strip():
                 msg_queue.put("detail", prefix + line)
     except Exception:
@@ -700,6 +1179,10 @@ class ConcurrentTranslationPool:
             msg_queue.put("detail", msg)
 
         send_status(_("status_translating_start", idx=worker_idx, base=base))
+        # 进入翻译阶段：先把进度条推到阶段起点，避免界面上停在上一阶段不动的错觉
+        msg_queue.put_progress(
+            ev='task_state', key=base, state='loading', percent=_stage_percent('loading'),
+        )
 
         # 创建工作空间
         workspace = ConcurrentTranslationPool._create_workspace_impl(project_dir, worker_idx)
@@ -749,8 +1232,15 @@ class ConcurrentTranslationPool:
                         try:
                             progress = json.loads(line.split(' ', 1)[1])
                             done, total = progress['done'], progress['total']
+                            percent = int(done * 100 / total) if total else 0
                             msg_queue.put('status', _("translation_progress", base=base, done=done, total=total,
-                                percent=int(done * 100 / total) if total else 0, seconds=progress['seconds']))
+                                percent=percent, seconds=progress['seconds']))
+                            # 真实句数进度直接映射到 51~95 段，不再有跑马灯。
+                            msg_queue.put_progress(
+                                ev='task_state', key=base, state='translate',
+                                name=base,
+                                percent=_stage_percent('translate', percent / 100.0),
+                            )
                             continue
                         except (ValueError, KeyError, TypeError):
                             pass
@@ -782,15 +1272,22 @@ class ConcurrentTranslationPool:
                 raise subprocess.CalledProcessError(retcode, _TRANSLATE_CMD)
         except Exception as e:
             send_status(_("status_translating_error", idx=worker_idx, base=base, error=e))
+            # 用户主动取消时不要把任务标红，保留「已取消」状态
+            if not stop_event.is_set():
+                msg_queue.put_progress(ev='task_state', key=base, state='failed')
             raise
 
         # 生成翻译后字幕
         send_status(_("status_translating_srt", idx=worker_idx, base=base))
+        msg_queue.put_progress(
+            ev='task_state', key=base, state='synth', percent=_stage_percent('synth', 0),
+        )
         ConcurrentTranslationPool._generate_output_impl(
             json_src, base_path, output_dir, output_format, workspace, orig_srt_path,
             ConcurrentTranslationPool.discard_original_srt)
 
         send_status(_("status_translating_done", idx=worker_idx, base=base))
+        msg_queue.put_progress(ev='task_state', key=base, state='done', percent=100)
 
     @staticmethod
     def _create_workspace_impl(project_dir, worker_idx):
@@ -980,8 +1477,9 @@ class ConcurrentTranslationPool:
                         self._error_count += 1
                     self._msg_queue.put("status", _("status_translation_fail", error=e))
 
-                # 停止共享本地模型
-                self._stop_shared_local_model()
+                # 注意：这里**不要**停共享本地模型。串行模式下它是整批共用的，
+                # 每个文件都重载一次 12 GB 的 Sakura 要白等十几秒；整批结束由
+                # stop() 统一关闭。实测 43 个文件能省下 10 分钟以上。
         else:
             # 并发模式：放入队列
             tf_dict = {
@@ -1252,6 +1750,458 @@ def _save_api_key(api_key: str) -> None:
         f.write(f'VOICETRANSL_API_KEY={api_key}\n')
 
 
+TASK_STATE_COLORS = {
+    'waiting': '#8C9099',
+    'prepare': '#2E9BFF',
+    'extract': '#2E9BFF',
+    'asr': '#7C4DFF',
+    'queued': '#6B7A8F',
+    'loading': '#D9822B',
+    'translate': '#FF9F0A',
+    'synth': '#00B8A9',
+    'done': '#22C55E',
+    'failed': '#EF4444',
+    'cancelled': '#A8A8A8',
+    'skipped': '#9AA0A6',
+}
+FINAL_TASK_STATES = ('done', 'failed', 'skipped', 'cancelled')
+
+# 任务进度按阶段切分，保证同一任务内单调递增、不回退。
+# 比例按实测耗时粗调：提取音频最快，听写与翻译大致对半。
+TASK_STAGE_RANGES = {
+    'prepare': (0.0, 1.0),
+    'extract': (1.0, 5.0),
+    'asr': (5.0, 50.0),
+    'queued': (50.0, 50.0),
+    'loading': (50.0, 51.0),
+    'translate': (51.0, 95.0),
+    'synth': (95.0, 100.0),
+}
+
+
+def _stage_percent(stage: str, fraction: float = 0.0) -> float:
+    """把「阶段内进度 0~1」换算成整条任务的百分比。"""
+    low, high = TASK_STAGE_RANGES.get(stage, (0.0, 100.0))
+    fraction = max(0.0, min(1.0, float(fraction or 0.0)))
+    return low + (high - low) * fraction
+
+
+def _task_state_text(state: str) -> str:
+    return _('task_state_' + state if state in TASK_STATE_COLORS else 'task_state_waiting')
+
+
+class ProgressStrip(QWidget):
+    """自绘进度条：按状态换色，只显示确定进度（不做跑马灯）。"""
+
+    def __init__(self, parent=None, height=8, radius=None):
+        super().__init__(parent)
+        self._percent = 0.0
+        self._color = TASK_STATE_COLORS['waiting']
+        self._radius = height / 2 if radius is None else radius
+        self.setMinimumHeight(height)
+        self.setMaximumHeight(height)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_state(self, percent=0, color=None):
+        if color:
+            self._color = color
+        if percent is not None:
+            self._percent = max(0.0, min(100.0, float(percent)))
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        rect = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        track = QtGui.QColor(self._color)
+        track.setAlpha(38)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(rect, self._radius, self._radius)
+
+        width = rect.width() * self._percent / 100.0
+        if width <= 0:
+            return
+        painter.setBrush(QtGui.QColor(self._color))
+        painter.drawRoundedRect(
+            QtCore.QRectF(rect.left(), rect.top(), max(width, self._radius * 2), rect.height()),
+            self._radius, self._radius,
+        )
+
+
+# 全局行与任务行共用同一套右侧列宽，保证两条进度条右端对齐。
+# 右侧统计用 9pt 小字（与任务状态徽章一致），列宽按实测：100% 52px、最长
+# 「已用时：12小时34分」143px；进度条直接延伸到列前，不再留大段空白。
+PROGRESS_PERCENT_WIDTH = 56
+PROGRESS_TIME_WIDTH = 146
+
+
+def _format_elapsed(seconds: float) -> str:
+    """用时格式：45秒 / 3分05秒 / 1小时02分。"""
+    total = int(max(0, round(seconds)))
+    if total < 60:
+        return f'{total}秒'
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f'{minutes}分{secs:02d}秒'
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours}小时{minutes:02d}分'
+
+
+class TaskProgressRow(QWidget):
+    """任务列表中的一行：当前任务标记 + 文件名 + 状态徽章 + 进度条 + 百分比 + 用时。"""
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self._name = name
+        self._state = 'waiting'
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 1, 2, 1)
+        layout.setSpacing(8)
+
+        # 常驻占位（空文本时宽度仍保留），这样各行的列不会因为有没有标记而错位。
+        # 不能用 setVisible 切换：父窗口未显示时 isVisible() 恒为 False，判断会失效。
+        self.current_tag = QLabel('', self)
+        self.current_tag.setFixedWidth(74)
+        self.current_tag.setStyleSheet('color: #E53935; font-weight: 700;')
+        layout.addWidget(self.current_tag, 0)
+
+        self.name_label = QLabel(self)
+        self.name_label.setFixedWidth(300)
+        self.name_label.setToolTip(name)
+        layout.addWidget(self.name_label, 0)
+
+        self.state_label = QLabel(self)
+        self.state_label.setFixedWidth(62)
+        self.state_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.state_label, 0)
+
+        self.strip = ProgressStrip(self, height=6)
+        layout.addWidget(self.strip, 1)
+
+        self.percent_label = QLabel('0%', self)
+        self.percent_label.setFixedWidth(PROGRESS_PERCENT_WIDTH)
+        self.percent_label.setAlignment(Qt.AlignCenter)
+        self.percent_label.setStyleSheet('font-size: 9pt;')
+        layout.addWidget(self.percent_label, 0)
+
+        self.duration_label = QLabel('', self)
+        self.duration_label.setFixedWidth(PROGRESS_TIME_WIDTH)
+        self.duration_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.duration_label.setStyleSheet('color: #6B7280; font-size: 9pt;')
+        layout.addWidget(self.duration_label, 0)
+
+        self.set_state('waiting', 0)
+
+    def _elide(self):
+        metrics = QtGui.QFontMetrics(self.name_label.font())
+        self.name_label.setText(metrics.elidedText(self._name, Qt.ElideMiddle, max(150, self.name_label.width())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def set_current(self, is_current: bool):
+        """是不是正在跑的那条：是就在文件名前面亮红字「当前任务：」。"""
+        self.current_tag.setText(_('progress_current_tag') if is_current else '')
+
+    def set_duration(self, seconds=None, finished: bool = True):
+        """右侧用时列：进行中「已用时：X」；正常结束「总用时：X」；失败/取消按「已用时：X」冻结。"""
+        if seconds is None:
+            self.duration_label.setText('')
+            return
+        key = 'progress_total_elapsed' if finished else 'progress_elapsed'
+        self.duration_label.setText(_(key, time=_format_elapsed(seconds)))
+
+    def set_state(self, state: str, percent=None):
+        self._state = state
+        color = TASK_STATE_COLORS.get(state, TASK_STATE_COLORS['waiting'])
+        self.state_label.setText(_task_state_text(state))
+        self.state_label.setStyleSheet(
+            f'color: {color}; border: 1px solid {color}; border-radius: 7px; '
+            f'padding: 1px 6px; font-size: 9pt;'
+        )
+        if state in ('done', 'skipped'):
+            percent = 100.0
+        elif state in ('failed', 'cancelled'):
+            # 失败/取消：有明确的百分比就用它，否则冻结在进度条当前值
+            percent = self.strip._percent if percent is None else percent
+        elif percent is None:
+            percent = self.strip._percent
+        self.strip.set_state(percent, color)
+        self.percent_label.setText(f'{int(percent)}%')
+
+    def set_percent(self, percent: float):
+        self.strip.set_state(percent, TASK_STATE_COLORS.get(self._state))
+        self.percent_label.setText(f'{int(percent)}%')
+
+
+class TaskProgressBoard(SimpleCardWidget):
+    """任务进度面板：全局进度 + 每个任务的彩色进度条（进行中那条前面标红字「当前任务：」）。"""
+
+    titleChanged = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('taskProgressBoard')
+        self._rows: dict[str, TaskProgressRow] = {}
+        self._started: dict[str, float] = {}
+        self._total = 0
+        self._current_key = None
+        self._batch_started = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
+
+        glob = QHBoxLayout()
+        glob.setContentsMargins(2, 0, 2, 0)
+        glob.setSpacing(8)
+        self.global_label = BodyLabel('', self)
+        self.global_label.setMinimumWidth(150)
+        glob.addWidget(self.global_label, 0)
+        self.global_strip = ProgressStrip(self, height=10)
+        glob.addWidget(self.global_strip, 1)
+        self.global_percent_label = QLabel('0%', self)
+        self.global_percent_label.setFixedWidth(PROGRESS_PERCENT_WIDTH)
+        self.global_percent_label.setAlignment(Qt.AlignCenter)
+        self.global_percent_label.setStyleSheet('font-size: 9pt;')
+        glob.addWidget(self.global_percent_label, 0)
+        self.elapsed_label = QLabel('', self)
+        self.elapsed_label.setFixedWidth(PROGRESS_TIME_WIDTH)
+        self.elapsed_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.elapsed_label.setStyleSheet('color: #6B7280; font-size: 9pt;')
+        glob.addWidget(self.elapsed_label, 0)
+        self._global_layout = glob
+        layout.addLayout(glob)
+
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._refresh_elapsed)
+
+        self.scroll = QScrollArea(self)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        container = QWidget()
+        self.list_layout = QVBoxLayout(container)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(1)
+        self.list_layout.addStretch(1)
+        self.scroll.setWidget(container)
+        layout.addWidget(self.scroll)
+
+        self.reset(0)
+
+    # ---- 状态机 ----
+    def _sync_global_margins(self):
+        """超过 6 行出现滚动条时，全局行右侧同步让出滚动条宽度，进度条右端仍对齐。"""
+        bar_width = 0
+        if len(self._rows) > 6:
+            bar_width = max(0, self.scroll.verticalScrollBar().sizeHint().width())
+        self._global_layout.setContentsMargins(2, 0, 2 + bar_width, 0)
+
+    def _fit_list_height(self):
+        """列表按任务数伸缩，最多显示 6 行，超出的滚动。"""
+        rows = max(1, min(len(self._rows), 6))
+        self.scroll.setFixedHeight(rows * 22 + 6)
+        self._sync_global_margins()
+
+    def _sync_visibility(self):
+        """没有任务时整块面板自动隐藏，不占地方。"""
+        self.setVisible(bool(self._rows))
+
+    def _mark_current(self):
+        for key, row in self._rows.items():
+            row.set_current(key == self._current_key)
+
+    def reset(self, total: int):
+        for row in self._rows.values():
+            row.setParent(None)
+            row.deleteLater()
+        self._rows.clear()
+        self._started.clear()
+        self._total = max(0, int(total))
+        self._current_key = None
+        self._elapsed_timer.stop()
+        self._batch_started = time() if self._total > 0 else None
+        self._fit_list_height()
+        self._refresh_global()
+        if self._batch_started is None:
+            self.elapsed_label.setText('')
+        else:
+            self._elapsed_timer.start()
+        self._sync_visibility()
+        self._emit_title()
+
+    def _done_count(self) -> int:
+        """真正做完的数量（已完成/已跳过），取消和失败不算。"""
+        return sum(1 for row in self._rows.values() if row._state in ('done', 'skipped'))
+
+    def _completed_count(self) -> int:
+        """已结束的数量（含失败/取消），只用来判断这批是不是收尾了。"""
+        return sum(1 for row in self._rows.values() if row._state in FINAL_TASK_STATES)
+
+    def title_text(self) -> str:
+        """标题栏用的一句话：「正在翻译 xxx.mp4（总进度3/4）」，和面板上的数字同一来源。"""
+        if not self._rows:
+            return ''
+        total = self._total or len(self._rows)
+        progress = _('progress_global_label', done=self._done_count(), total=total)
+        row = self._rows.get(self._current_key) if self._current_key else None
+        if row is None:
+            # 取消过的批次不要报「全部结束」，说清楚是被取消了
+            if any(r._state == 'cancelled' for r in self._rows.values()):
+                return _('progress_title_cancelled', progress=progress)
+            if self._completed_count() >= total:
+                return _('progress_title_done', progress=progress)
+            return progress
+        verb = _('title_verb_' + row._state)
+        return _('progress_title_running', verb=verb, name=row._name, progress=progress)
+
+    def _emit_title(self):
+        try:
+            self.titleChanged.emit(self.title_text())
+        except Exception:
+            pass
+
+    def _refresh_elapsed(self):
+        """全局进度条与各任务子进度条后的计时：进行中显示「已用时」，整批结束显示「总用时」。"""
+        now = time()
+        # 子进度条：还没结束的任务每秒刷新「已用时：X」；结束的由 set_state 冻结为总用时/已用时
+        for key, row in self._rows.items():
+            started = self._started.get(key)
+            if started is None or row._state in FINAL_TASK_STATES:
+                continue
+            row.set_duration(max(0.0, now - started), finished=False)
+        if self._batch_started is None:
+            return
+        total = self._total or len(self._rows)
+        has_cancelled = any(row._state == 'cancelled' for row in self._rows.values())
+        finished = (
+            bool(self._rows) and total > 0
+            and self._completed_count() >= total and not has_cancelled
+        )
+        formatted = _format_elapsed(max(0.0, time() - self._batch_started))
+        if finished:
+            self._elapsed_timer.stop()
+            self.elapsed_label.setText(_('progress_total_elapsed', time=formatted))
+        else:
+            if has_cancelled and total > 0 and self._completed_count() >= total:
+                self._elapsed_timer.stop()
+            self.elapsed_label.setText(_('progress_elapsed', time=formatted))
+
+    def _refresh_global(self):
+        total = self._total or len(self._rows)
+        # 「已完成」只算真正做完的；取消的按它被冻结的百分比计入进度，
+        # 这样点取消后总进度停在原地，而不是跳到 100% 假装跑完了。
+        done = sum(1 for row in self._rows.values() if row._state in ('done', 'skipped'))
+        partial = sum(
+            min(row.strip._percent / 100.0, 0.99)
+            for row in self._rows.values()
+            if row._state not in FINAL_TASK_STATES or row._state == 'cancelled'
+        )
+        completed = done
+        self.global_label.setText(_('progress_global_label', done=done, total=total))
+        percent = ((completed + partial) * 100.0 / total) if total else 0.0
+        self.global_strip.set_state(percent, '#2E9BFF' if percent < 100 else TASK_STATE_COLORS['done'])
+        self.global_percent_label.setText(f'{int(percent)}%')
+        self._refresh_elapsed()
+
+    def _row(self, key: str, name: str = '') -> TaskProgressRow:
+        row = self._rows.get(key)
+        if row is None:
+            row = TaskProgressRow(name or key)
+            self._rows[key] = row
+            self.list_layout.insertWidget(self.list_layout.count() - 1, row)
+            row._elide()
+            self._fit_list_height()
+            self._sync_visibility()
+        return row
+
+    def start_task(self, key: str, name: str, state='prepare', percent=None):
+        row = self._row(key, name)
+        self._started.setdefault(key, time())
+        if self._batch_started is None:
+            self._batch_started = time()
+            self._elapsed_timer.start()
+        if state and state not in FINAL_TASK_STATES and state != 'waiting':
+            self._current_key = key
+            self._mark_current()
+        self.set_state(key, state, percent)
+        self.scroll.ensureWidgetVisible(row)
+
+    def set_state(self, key: str, state: str, percent=None):
+        row = self._rows.get(key)
+        if row is None:
+            return
+        row.set_state(state, percent)
+        if state in FINAL_TASK_STATES:
+            started = self._started.get(key)
+            if started is not None:
+                # 正常做完/跳过显示「总用时」；失败/取消只是中途停止，按「已用时」冻结
+                row.set_duration(
+                    max(0.0, time() - started),
+                    finished=state in ('done', 'skipped'),
+                )
+            if self._current_key == key:
+                self._current_key = None
+                self._mark_current()
+        self._refresh_global()
+        self._emit_title()
+
+    def set_percent(self, key: str, percent: float):
+        row = self._rows.get(key)
+        if row is None:
+            return
+        row.set_percent(percent)
+        if self._current_key == key:
+            self._mark_current()
+            self._emit_title()
+        self._refresh_global()
+
+    def apply(self, payload: dict):
+        """处理来自工作线程的进度事件。"""
+        event = payload.get('ev')
+        if event == 'batch':
+            self.reset(payload.get('total') or 0)
+        elif event == 'task_start':
+            self.start_task(payload.get('key') or '', payload.get('name') or '',
+                            payload.get('state') or 'prepare', payload.get('percent'))
+        elif event == 'task_state':
+            key = payload.get('key') or ''
+            state = payload.get('state') or 'prepare'
+            if key not in self._rows:
+                return
+            if state not in FINAL_TASK_STATES and state != 'waiting':
+                self._current_key = key
+                self._mark_current()
+            self.set_state(key, state, payload.get('percent'))
+        elif event == 'task_percent':
+            self.set_percent(payload.get('key') or '', payload.get('percent') or 0)
+        elif event == 'abort_current':
+            key = self._current_key
+            if key and key in self._rows and self._rows[key]._state not in FINAL_TASK_STATES:
+                self.set_state(key, 'failed')
+        elif event == 'cancelled':
+            # 用户点了取消：把所有还没结束的任务立刻标灰并冻结用时
+            for key in list(self._rows):
+                if self._rows[key]._state not in FINAL_TASK_STATES:
+                    self.set_state(key, 'cancelled')
+            self._current_key = None
+            self._mark_current()
+            self._refresh_global()
+            self._emit_title()
+        elif event == 'batch_done':
+            self._current_key = None
+            for key in list(self._rows):
+                if self._rows[key]._state not in FINAL_TASK_STATES:
+                    self.set_state(key, 'skipped')
+            self._mark_current()
+            self._refresh_global()
+            self._emit_title()
+
+
 class MainWindow(QMainWindow):
     status = pyqtSignal(str)
 
@@ -1266,6 +2216,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self._active_task_button = None
         self._cancel_requested = False
+        self._force_quit = False
         self._suppress_auto_save = True
         self._button_mirrors = []
         self._dynamic_i18n_labels = []
@@ -1277,7 +2228,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(_("window_title"))
         self.setWindowIcon(QtGui.QIcon('icon.png'))
         self.init_system_tray()
-        self.status.connect(lambda x: self.setWindowTitle(f"{_('window_title')} - {x}"))
+        self.status.connect(self._refresh_window_title)
         self.resize(800, 600)
         self.splashScreen = SplashScreen(self.windowIcon(), self)
         self.splashScreen.setIconSize(QSize(102, 102))
@@ -1286,6 +2237,8 @@ class MainWindow(QMainWindow):
         self._log_level_filter = 'ALL'  # 日志级别过滤默认值
         self.setup_timer()
         self.splashScreen.finish()
+        # 稍等窗口画完再检查本地模型，避免对话框压住启动画面
+        QTimer.singleShot(1200, self._check_local_models)
 
     def _load_ui_language(self):
         """从 gui_settings.yaml 加载已保存的界面语言，在任何 _() 调用之前执行"""
@@ -1298,6 +2251,20 @@ class MainWindow(QMainWindow):
                     set_language(saved_lang)
         except Exception:
             pass
+
+    def _refresh_window_title(self, status_msg=None):
+        """标题栏：有任务时跟进度面板保持一致，没任务时退回普通标题。"""
+        base = _('window_title')
+        board = getattr(self, 'progress_board', None)
+        if board is not None:
+            text = board.title_text() if board.isVisible() else ''
+            if text:
+                self.setWindowTitle(f'{base} - {text}')
+                return
+        if status_msg:
+            self.setWindowTitle(f'{base} - {status_msg}')
+        else:
+            self.setWindowTitle(base)
 
     def _emit_status(self, msg: str):
         """同时向统一消息队列和窗口标题发送状态消息"""
@@ -1345,6 +2312,14 @@ class MainWindow(QMainWindow):
         enable_translation = self.enable_translation_checkbox.isChecked()
         change_prompt_mode = self.change_prompt_mode.currentData() if hasattr(self, 'change_prompt_mode') else '不修改'
         auto_shutdown = self.auto_shutdown_checkbox.isChecked() if hasattr(self, 'auto_shutdown_checkbox') else False
+        close_to_tray = (
+            self.close_to_tray_checkbox.isChecked()
+            if hasattr(self, 'close_to_tray_checkbox') else True
+        )
+        allow_multi_instance = (
+            self.allow_multi_instance_checkbox.isChecked()
+            if hasattr(self, 'allow_multi_instance_checkbox') else False
+        )
         target_translation_lang = self.target_lang.currentData() if hasattr(self, 'target_lang') else 'zh-cn'
         current_lang = get_language()
 
@@ -1379,6 +2354,8 @@ class MainWindow(QMainWindow):
             'enable_translation': enable_translation,
             'change_prompt_mode': change_prompt_mode,
             'auto_shutdown': auto_shutdown,
+            'close_to_tray': close_to_tray,
+            'allow_multi_instance': allow_multi_instance,
             'log_level_filter': self.log_filter_combo.currentText(),
             'verbose_mode': self.verbose_checkbox.isChecked(),
             'ui_language': current_lang,
@@ -1441,6 +2418,8 @@ class MainWindow(QMainWindow):
             (('io_output_target_label', 'output_target_combo'), 'io_output_target_tip'),
             (('io_output_type_label', 'output_type_combo'), 'io_output_type_tip'),
             (('discard_original_srt_checkbox',), 'io_discard_original_tip'),
+            (('allow_multi_instance_checkbox',), 'io_allow_multi_instance_tip'),
+            (('close_to_tray_checkbox',), 'io_close_to_tray_tip'),
             (('enable_segment_checkbox',), 'io_segment_tip'),
             (('dict_before_label', 'before_dict'), 'dict_before_tip'),
             (('dict_gpt_label', 'gpt_dict'), 'dict_gpt_tip'),
@@ -1729,6 +2708,10 @@ class MainWindow(QMainWindow):
             self.log_tab: 5,
         }
 
+        self.progress_board = TaskProgressBoard(central)
+        self.progress_board.titleChanged.connect(self._on_progress_title)
+        root_layout.addWidget(self.progress_board)
+
         realtime_frame = SimpleCardWidget(central)
         realtime_frame.setObjectName('realtimeOutputPanel')
         realtime_layout = QVBoxLayout(realtime_frame)
@@ -1741,6 +2724,11 @@ class MainWindow(QMainWindow):
         self.output_text_edit.setMaximumHeight(170)
         realtime_layout.addWidget(self.output_text_edit)
         root_layout.addWidget(realtime_frame)
+
+    def _on_progress_title(self, text: str):
+        """进度面板决定了当前阶段，标题栏直接跟它走。"""
+        if text and self.progress_board.isVisible():
+            self.setWindowTitle(f"{_('window_title')} - {text}")
 
     def browse_synth_video(self):
         files, _unused = QFileDialog.getOpenFileNames(self, _("dialog_select_video"), "", "Video Files (*.mp4 *.mkv *.avi *.mov *.flv);;All Files (*)")
@@ -1920,6 +2908,21 @@ class MainWindow(QMainWindow):
             unique.append(item)
         return unique
 
+    def _on_asr_model_changed(self, *_):
+        """模型下拉框切换时把后端同步到匹配值（如选 haas 模型 → 后端 haas）。"""
+        self._sync_backend_to_model()
+
+    def _sync_backend_to_model(self):
+        if not hasattr(self, 'asr_backend') or not hasattr(self, 'asr_model_file'):
+            return
+        recommended = _recommended_backend_for_model(self.asr_model_file.currentText())
+        if not recommended:
+            return
+        if self.asr_backend.findText(recommended) < 0:
+            self.asr_backend.addItem(recommended)
+        if self.asr_backend.currentText() != recommended:
+            self.asr_backend.setCurrentText(recommended)
+
     def refresh_speech_model_lists(self):
         if hasattr(self, 'asr_model_file'):
             current_model = self.asr_model_file.currentText()
@@ -1974,6 +2977,12 @@ class MainWindow(QMainWindow):
 
         self._cancel_requested = True
         self._emit_status(_("status_cancelling"))
+        # 直接刷界面：不等工作线程，也不依赖消息队列（队列随时可能被 drain_all 清掉）
+        try:
+            self.progress_board.apply({'ev': 'cancelled'})
+            self._refresh_window_title()
+        except Exception:
+            pass
         self._set_action_button_enabled(self.cancel_button, False)
         try:
             if self.worker:
@@ -2048,6 +3057,8 @@ class MainWindow(QMainWindow):
             saved_backend = gui_settings.get('asr_backend', 'qwen3-1.7b')
             if saved_backend:
                 self.asr_backend.setCurrentText(saved_backend)
+            # 旧配置里可能存着「haas 模型 + qwen3-1.7b 后端」这类错配，加载时纠正
+            self._sync_backend_to_model()
             saved_translator = gui_settings.get('translator', '')
             enable_translation = gui_settings.get(
                 'enable_translation', saved_translator != NO_TRANSLATION
@@ -2117,6 +3128,12 @@ class MainWindow(QMainWindow):
                     self.change_prompt_mode.setCurrentIndex(_pm_idx)
             if hasattr(self, 'auto_shutdown_checkbox'):
                 self.auto_shutdown_checkbox.setChecked(gui_settings.get('auto_shutdown', False))
+            if hasattr(self, 'close_to_tray_checkbox'):
+                self.close_to_tray_checkbox.setChecked(
+                    gui_settings.get('close_to_tray', True) is not False)
+            if hasattr(self, 'allow_multi_instance_checkbox'):
+                self.allow_multi_instance_checkbox.setChecked(
+                    gui_settings.get(SINGLE_INSTANCE_SETTING_KEY, False) is True)
             # 日志级别过滤和详细模式
             log_filter = gui_settings.get('log_level_filter', 'ALL')
             if hasattr(self, 'log_filter_combo'):
@@ -2204,7 +3221,7 @@ class MainWindow(QMainWindow):
         self.tray_restore_action = QAction(_("tray_show"), self)
         self.tray_quit_action = QAction(_("tray_quit"), self)
         self.tray_restore_action.triggered.connect(self.restore_from_tray)
-        self.tray_quit_action.triggered.connect(QApplication.instance().quit)
+        self.tray_quit_action.triggered.connect(self.quit_from_tray)
 
         tray_menu.addAction(self.tray_restore_action)
         tray_menu.addSeparator()
@@ -2221,6 +3238,190 @@ class MainWindow(QMainWindow):
     def on_tray_activated(self, reason):
         if reason == QSystemTrayIcon.Trigger:
             self.restore_from_tray()
+
+    # ------------------------------------------------------------------
+    # 首次使用：按显卡显存推荐并自动准备本地模型
+    # ------------------------------------------------------------------
+    def _gpu_display_name(self) -> str:
+        try:
+            creationflags = 0x08000000 if os.name == 'nt' else 0
+            result = subprocess.run(
+                ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+                capture_output=True, text=True, timeout=6, creationflags=creationflags,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip().splitlines()[0].strip()
+        except Exception:
+            pass
+        return 'GPU'
+
+    def _check_local_models(self):
+        """启动后检查：配置里没指定本地模型时，按显存给出组合并询问下载。"""
+        if getattr(self, '_model_setup_running', False):
+            return
+        if not getattr(self, 'translator_mode', None):
+            return
+
+        total, _free = _gpu_vram_mb()
+        if not total:
+            return
+
+        # 在线翻译模式不需要本地翻译模型，别拿 12 GB 的下载去打扰
+        try:
+            if self.translator_mode.currentData() != 'local':
+                return
+        except Exception:
+            pass
+
+        plan = recommend_local_models(total)
+        gpu = self._gpu_display_name()
+        vram_gb = f'{total / 1024:.0f}'
+
+        if plan is None:
+            if not getattr(self, '_model_notice_shown', False):
+                self._model_notice_shown = True
+                manual = '\n'.join(
+                    f'{MODEL_CATALOG[k]["dir"]}/{MODEL_CATALOG[k]["file"]}'
+                    for k in ('asr-haas-f16', 'aligner-q4', 'sakura-iq4xs')
+                )
+                QMessageBox.information(
+                    self, _('model_setup_title'),
+                    _('model_setup_too_small', gpu=gpu, vram=vram_gb, files=manual),
+                )
+            return
+
+        wanted = (plan['translation'], plan['asr'], plan['aligner'], plan['vad'])
+        missing = [key for key in wanted if not model_present(key)]
+
+        if not missing:
+            # 文件都在：只有当前选择指向不存在的文件时才帮忙改配置，
+            # 用户手动选过别的模型（比如 whisper）就不要动他
+            if self._current_selection_usable():
+                return
+            self._apply_model_plan(plan)
+            return
+
+        items = '\n'.join(
+            f'· {MODEL_LABELS[key][0]}　{MODEL_LABELS[key][1]} GB' for key in missing
+        )
+        answer = QMessageBox.question(
+            self, _('model_setup_title'),
+            _('model_setup_ask', gpu=gpu, vram=vram_gb, items=items,
+              size=f'{model_download_size_mb(missing):.1f}'),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+        )
+        if answer != QMessageBox.Yes:
+            self._emit_status(_('model_setup_later'))
+            return
+
+        self._start_model_download(missing, plan)
+
+    def _start_model_download(self, keys, plan):
+        self._model_setup_running = True
+        state = {}
+        thread = _LocalModelSetupThread(keys, state)
+
+        dialog = QProgressDialog(_('model_setup_downloading'), '', 0, 1000, self)
+        dialog.setWindowTitle(_('model_setup_title'))
+        dialog.setWindowModality(Qt.ApplicationModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumDuration(0)
+        dialog.setCancelButton(None)
+        dialog.setMinimumWidth(420)
+        dialog.show()
+
+        timer = QTimer(self)
+
+        def tick():
+            key = state.get('key')
+            total_bytes = max(1, state.get('total') or 1)
+            done_bytes = state.get('done') or 0
+            index = state.get('index') or 0
+            overall = (index + min(1.0, done_bytes / total_bytes)) / max(1, len(keys))
+            dialog.setValue(int(overall * 1000))
+            if key:
+                dialog.setLabelText(_(
+                    'model_setup_progress',
+                    label=MODEL_LABELS[key][0],
+                    percent=f'{done_bytes * 100 / total_bytes:.0f}',
+                    mb=f'{done_bytes / (1024 * 1024):.0f}',
+                ))
+
+            phase = state.get('phase')
+            if phase == 'done':
+                timer.stop()
+                dialog.close()
+                self._model_setup_running = False
+                self._apply_model_plan(plan)
+                QMessageBox.information(self, _('model_setup_title'), _('model_setup_done'))
+            elif phase == 'failed':
+                timer.stop()
+                dialog.close()
+                self._model_setup_running = False
+                QMessageBox.warning(
+                    self, _('model_setup_title'),
+                    _('model_setup_failed', error=str(state.get('error') or '')[:500]),
+                )
+
+        timer.timeout.connect(tick)
+        thread.start()
+        timer.start(300)
+
+    def _current_selection_usable(self) -> bool:
+        """界面上当前选中的三个模型文件是否真的存在。"""
+        checks = (('llama', self.sakura_file), ('crispasr', self.asr_model_file),
+                  ('crispasr', self.aligner_file))
+        for folder, combo in checks:
+            name = (combo.currentText() or '').strip()
+            if not name or not (Path(folder) / name).is_file():
+                return False
+        return True
+
+    def _apply_model_plan(self, plan):
+        """把推荐的模型写进界面与配置，刷新下拉框。"""
+        try:
+            self.sakura_file.clear()
+            self.sakura_file.addItems(sorted(
+                name for name in os.listdir('llama') if name.endswith('.gguf')
+            ))
+            self.asr_model_file.clear()
+            self.asr_model_file.addItems(_list_crispasr_models())
+            self.aligner_file.clear()
+            self.aligner_file.addItems(_list_crispasr_aligners())
+        except OSError:
+            return
+
+        self.sakura_file.setCurrentText(MODEL_CATALOG[plan['translation']]['file'])
+        self.asr_model_file.setCurrentText(MODEL_CATALOG[plan['asr']]['file'])
+        self.aligner_file.setCurrentText(MODEL_CATALOG[plan['aligner']]['file'])
+        if hasattr(self, 'asr_backend'):
+            backend = _recommended_backend_for_model(MODEL_CATALOG[plan['asr']]['file'])
+            if backend:
+                if self.asr_backend.findText(backend) < 0:
+                    self.asr_backend.addItem(backend)
+                self.asr_backend.setCurrentText(backend)
+
+        # 本地翻译器：切到 local 模式并选中 Sakura
+        try:
+            if hasattr(self, 'translator_mode'):
+                index = self.translator_mode.findData('local')
+                if index >= 0:
+                    self.translator_mode.setCurrentIndex(index)
+            if hasattr(self, 'local_translator_group'):
+                for i in range(self.local_translator_group.count()):
+                    if 'sakura' in self.local_translator_group.itemText(i).lower():
+                        self.local_translator_group.setCurrentIndex(i)
+                        break
+        except Exception:
+            pass
+
+        try:
+            self.save_config(silent=True)
+        except Exception:
+            pass
+        self._emit_status(_('model_setup_applied',
+                            translation=MODEL_CATALOG[plan['translation']]['file']))
 
     def _check_auto_shutdown(self):
         """在 GUI 线程中检查并发起系统关机。"""
@@ -2245,6 +3446,14 @@ class MainWindow(QMainWindow):
         if not hasattr(self, 'msg_queue'):
             return
 
+        board = getattr(self, 'progress_board', None)
+        if board is not None:
+            for payload in self.msg_queue.drain_progress():
+                try:
+                    board.apply(payload)
+                except Exception:
+                    pass
+
         entries = self.msg_queue.drain()
         if not entries:
             return
@@ -2255,9 +3464,19 @@ class MainWindow(QMainWindow):
                 completion_msg = _("status_all_done")
                 self.output_text_edit.append(completion_msg)
                 self.log_display.appendPlainText(completion_msg)
+                board = getattr(self, 'progress_board', None)
+                if board is not None:
+                    board.apply({'ev': 'batch_done'})
                 self._check_auto_shutdown()
             elif target == 'status':
                 self.output_text_edit.append(text)
+            elif target == 'progress':
+                board = getattr(self, 'progress_board', None)
+                if board is not None:
+                    try:
+                        board.apply(json.loads(text))
+                    except (ValueError, TypeError):
+                        pass
             elif target == 'detail':
                 # 应用日志级别过滤
                 if self._log_level_filter != 'ALL':
@@ -2271,7 +3490,35 @@ class MainWindow(QMainWindow):
             scrollbar.setValue(scrollbar.maximum())
 
     def closeEvent(self, event):
-        """确保在关闭窗口时停止定时器并关闭子进程，检查本地模型是否已关闭"""
+        """点 X 的默认行为是收回托盘继续跑；托盘「退出」或关掉开关时才真正退出。"""
+        tray = getattr(self, 'tray_icon', None)
+        wants_tray = True
+        if hasattr(self, 'close_to_tray_checkbox'):
+            wants_tray = self.close_to_tray_checkbox.isChecked()
+        if not getattr(self, '_force_quit', False) and wants_tray and tray is not None:
+            # 先把配置落盘，窗口藏起来但定时器和任务继续
+            try:
+                self.save_config(silent=True)
+            except Exception:
+                pass
+            self.hide()
+            tray.show()
+            tray.showMessage(
+                "VoiceTransl", _("tray_close_hint"),
+                QSystemTrayIcon.Information, 3000,
+            )
+            event.ignore()
+            return
+        self._exit_application(event)
+
+    def quit_from_tray(self):
+        """托盘菜单「退出」：标记强制退出，再走正常 close 流程（存配置、清子进程）。"""
+        self._force_quit = True
+        self.close()
+
+    def _exit_application(self, event):
+        """真正退出：停定时器、清子进程、关本地模型。"""
+        event.accept()
         try:
             self.save_config(silent=True)
         except Exception:
@@ -2490,6 +3737,9 @@ class MainWindow(QMainWindow):
             'output_dir_button': 'io_browse_dir_btn',
             'use_input_dir_checkbox': 'io_use_input_dir_checkbox',
             'auto_shutdown_checkbox': 'io_auto_shutdown_checkbox',
+            'discard_original_srt_checkbox': 'io_discard_original_label',
+            'close_to_tray_checkbox': 'io_close_to_tray_checkbox',
+            'allow_multi_instance_checkbox': 'io_allow_multi_instance_checkbox',
             'io_output_target_label': 'io_output_target_label',
             'io_output_type_label': 'io_output_type_label',
             'run_button': 'io_run_btn',
@@ -2617,7 +3867,7 @@ class MainWindow(QMainWindow):
         for source_button, mirror_button in self._button_mirrors:
             mirror_button.setText(source_button.text())
 
-        self.setWindowTitle(_("window_title"))
+        self._refresh_window_title()
         self.about_avatar.setToolTip(_("about_title"))
         self.verbose_checkbox.setToolTip(_("log_verbose_tooltip"))
         if getattr(self, 'tray_icon', None):
@@ -2761,16 +4011,6 @@ class MainWindow(QMainWindow):
         output_dir_layout.addWidget(self.output_dir_button)
         self.input_output_layout.addLayout(output_dir_layout)
 
-        selection_layout = QHBoxLayout()
-        self.use_input_dir_checkbox = QCheckBox(_("io_use_input_dir_checkbox"))
-        self.use_input_dir_checkbox.stateChanged.connect(self.update_output_dir_controls)
-        selection_layout.addWidget(self.use_input_dir_checkbox)
-        selection_layout.addStretch()
-        self.auto_shutdown_checkbox = QCheckBox(_("io_auto_shutdown_checkbox"))
-        selection_layout.addWidget(self.auto_shutdown_checkbox)
-        selection_layout.addStretch()
-        self.input_output_layout.addLayout(selection_layout)
-        
         # Subtitle target and file type are selected independently.
         format_layout = QHBoxLayout()
         self.io_output_target_label = BodyLabel(_("io_output_target_label"))
@@ -2793,10 +4033,40 @@ class MainWindow(QMainWindow):
         format_layout.addWidget(self.output_type_combo, 1)
         self.input_output_layout.addLayout(format_layout)
 
+        # 选项区统一为两列网格：左列放输出相关（输出到源文件目录 / 不保存原始字幕），
+        # 右列放程序行为（完成后自动关机 + 点关闭时最小化到托盘 / 允许同时运行多个实例）。
+        # 多开与「不保存原始字幕」同行且在其右侧；各列左对齐，不再用 stretch 把控件甩到两端。
+        self.use_input_dir_checkbox = QCheckBox(_("io_use_input_dir_checkbox"))
+        self.use_input_dir_checkbox.stateChanged.connect(self.update_output_dir_controls)
         # 听写产出的原始字幕（日文 .srt）默认不留存，只保留翻译成品
         self.discard_original_srt_checkbox = QCheckBox(_("io_discard_original_label"))
         self.discard_original_srt_checkbox.setChecked(True)
-        self.input_output_layout.addWidget(self.discard_original_srt_checkbox)
+        self.auto_shutdown_checkbox = QCheckBox(_("io_auto_shutdown_checkbox"))
+        # 默认单实例；勾选后允许同时运行多个 VoiceTransl（下次启动生效）
+        self.allow_multi_instance_checkbox = QCheckBox(_("io_allow_multi_instance_checkbox"))
+        # 默认开启：窗口关闭后收进托盘继续跑（读配置时会覆盖）
+        self.close_to_tray_checkbox = QCheckBox(_("io_close_to_tray_checkbox"))
+        self.close_to_tray_checkbox.setChecked(True)
+        self.close_to_tray_checkbox.setToolTip(_("io_close_to_tray_tip"))
+
+        option_layout = QGridLayout()
+        option_layout.setContentsMargins(0, 2, 0, 0)
+        option_layout.setHorizontalSpacing(8)
+        option_layout.setVerticalSpacing(8)
+        option_layout.addWidget(self.use_input_dir_checkbox, 0, 0)
+        option_layout.addWidget(self.discard_original_srt_checkbox, 1, 0)
+        # 右列第一行：完成后自动关机在左，点关闭时最小化到托盘推到最右边（同一行）
+        behavior_row = QHBoxLayout()
+        behavior_row.setContentsMargins(0, 0, 0, 0)
+        behavior_row.setSpacing(16)
+        behavior_row.addWidget(self.auto_shutdown_checkbox)
+        behavior_row.addStretch(1)
+        behavior_row.addWidget(self.close_to_tray_checkbox)
+        option_layout.addLayout(behavior_row, 0, 1)
+        option_layout.addWidget(self.allow_multi_instance_checkbox, 1, 1)
+        option_layout.setColumnStretch(0, 1)
+        option_layout.setColumnStretch(1, 1)
+        self.input_output_layout.addLayout(option_layout)
 
         button_layout = QHBoxLayout()
         self.run_button = QPushButton(_("io_run_btn"))
@@ -2889,6 +4159,8 @@ class MainWindow(QMainWindow):
         if self.asr_backend.findText('qwen3-1.7b') >= 0:
             self.asr_backend.setCurrentText('qwen3-1.7b')
         self.settings_layout.addWidget(self.asr_backend)
+        # 放在后端控件建好之后连接：初始化时 addItems 不会触发，之后用户改模型才同步后端
+        self.asr_model_file.currentTextChanged.connect(self._on_asr_model_changed)
 
         self.settings_asr_param_label = BodyLabel(_("settings_asr_param_label"))
         self.settings_layout.addWidget(self.settings_asr_param_label)
@@ -3360,6 +4632,11 @@ def error_handler(func):
             func(self)
         except Exception as e:
             self._emit_status(_("status_generic_error", error=e))
+            # 让进度面板把出错的那条任务标红，而不是一直停在「进行中」
+            try:
+                self.msg_queue.put_progress(ev='abort_current')
+            except Exception:
+                pass
             # Ensure all child processes are terminated on error
             try:
                 self.stop()
@@ -3367,6 +4644,70 @@ def error_handler(func):
                 self.finished.emit()
 
     return wrapper
+
+
+def _crispasr_installed() -> bool:
+    exe = Path('crispasr') / ('crispasr.exe' if os.name == 'nt' else 'crispasr')
+    return exe.is_file()
+
+
+def _gpu_vram_mb():
+    """返回 (总显存, 空闲显存) MiB。取不到返回 (None, None)。"""
+    try:
+        creationflags = 0x08000000 if os.name == 'nt' else 0
+        result = subprocess.run(
+            ['nvidia-smi', '--query-gpu=memory.total,memory.free',
+             '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=8, creationflags=creationflags,
+        )
+        if result.returncode != 0:
+            return None, None
+        total, free = result.stdout.strip().splitlines()[0].split(',')[:2]
+        return int(total), int(free)
+    except Exception:
+        return None, None
+
+
+def _gpu_free_mb():
+    """当前显卡空闲显存（MiB），兼容旧调用。"""
+    return _gpu_vram_mb()[1]
+
+
+def _model_mb(path_value) -> int:
+    """模型文件的 MB 数；相对路径按 crispasr/ 解析（与 _build_crispasr_command 一致）。"""
+    try:
+        path = Path(path_value)
+        if not path.is_absolute():
+            path = Path('crispasr') / path
+        return int(path.stat().st_size / (1024 * 1024))
+    except OSError:
+        return 0
+
+
+# CrispASR --print-progress 的输出： "crispasr: progress =  42% (10/24 slices)"
+_ASR_PROGRESS_RE = re.compile(r'progress\s*=\s*(\d+)\s*%', re.IGNORECASE)
+
+
+def _ensure_vad_model_ready(msg_queue=None, emit_status=None, task_key=None):
+    """VAD 权重缺失时下载；进度折算进当前任务进度条。"""
+    if vad_model_present():
+        return
+    # 连 crispasr 本体都不在时不折腾下载：_build_crispasr_command 会给出更准确的报错。
+    if not _crispasr_installed():
+        return
+
+    def on_progress(done, total):
+        if task_key and total and msg_queue is not None:
+            msg_queue.put_progress(
+                ev='task_percent', key=task_key,
+                percent=int(min(99, done * 100 / total)),
+            )
+
+    if msg_queue is not None:
+        msg_queue.put("detail", _('vad_download_needed', path=vad_model_path()))
+    ensure_vad_model(emit_status=emit_status, on_progress=on_progress)
+
+
 class MainWorker(QObject):
     finished = pyqtSignal()
     show_model_dialog = pyqtSignal(list)
@@ -3389,7 +4730,7 @@ class MainWorker(QObject):
         self.msg_queue.put("status", msg)
         self.status.emit(msg)
 
-    def _start_process(self, args, label=None):
+    def _start_process(self, args, label=None, on_line=None):
         creationflags = 0x08000000 if os.name == 'nt' else 0
         proc = subprocess.Popen(
             args,
@@ -3398,7 +4739,7 @@ class MainWorker(QObject):
         )
         reader = threading.Thread(
             target=_stream_proc_to_queue,
-            args=(proc, self.msg_queue, label),
+            args=(proc, self.msg_queue, label, on_line),
             daemon=True,
         )
         with self._child_processes_lock:
@@ -3445,6 +4786,11 @@ class MainWorker(QObject):
         """Request cooperative cancellation without blocking the GUI thread."""
         self._stop_requested = True
         self._stop_event.set()
+        # 立刻把界面上还在「跑」的任务标成已取消，不让它们停在半路
+        try:
+            self.msg_queue.put_progress(ev='cancelled')
+        except Exception:
+            pass
 
         # Wake subprocess waiters promptly.  Full waiting and cleanup remains
         # in stop()/the worker's normal unwind path.
@@ -3691,6 +5037,11 @@ class MainWorker(QObject):
             self._emit_status(_(
                 "status_offline_asr_test_starting", model=model_file
             ))
+            # 与正式流程一致：缺 VAD 权重先自动补齐，否则 CrispASR 只会 exit(1)
+            _ensure_vad_model_ready(
+                msg_queue=getattr(self, 'msg_queue', None),
+                emit_status=getattr(self, '_emit_status', None),
+            )
             test_root = Path('project/cache/asr_tests')
             test_root.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='test_', dir=test_root) as temp_dir:
@@ -4028,7 +5379,7 @@ class MainWorker(QObject):
     def _process_single_audio(
         self, wav_file, asr_model_file, aligner_file, asr_backend, language,
         param_crispasr, json_path, start_named_proc, stop_named_proc,
-        max_chars=None,
+        max_chars=None, task_key=None, task_name=None,
     ):
         """使用 CrispASR + forced aligner 处理单个音频文件。"""
         base_path = wav_file[:-4]  # 去掉 .wav
@@ -4041,13 +5392,38 @@ class MainWorker(QObject):
         generated_srt = output_base.with_suffix('.srt')
         try:
             shutil.copyfile(wav_file, staged_input)
+            # VAD 权重缺失时（自行更新 crispasr 目录或从源码构建）上游会直接
+            # exit(1)。这里先确保权重存在，找不到就自动下载。
+            _ensure_vad_model_ready(
+                msg_queue=getattr(self, 'msg_queue', None),
+                emit_status=getattr(self, '_emit_status', None),
+                task_key=task_key,
+            )
+            # 常驻的翻译模型可能把显存吃满，先按实际余量决定要不要让位
+            release = getattr(self, '_release_translation_model_for_asr', None)
+            if release is not None:
+                release(asr_model_file, aligner_file)
             command = _build_crispasr_command(
                 staged_input, output_base, asr_model_file, language, param_crispasr,
                 aligner_file=aligner_file, backend=asr_backend,
                 max_chars=max_chars,
             )
             self.msg_queue.put("detail", _format_command(command))
-            asr_proc, _unused = start_named_proc('crispasr', command)
+            # 把 CrispASR 的 "progress = 42% (10/24 slices)" 直接折算成任务进度，
+            # 解析掉的行不再进日志框，免得刷屏。
+            def _on_asr_line(line, _key=task_key):
+                if not _key:
+                    return False
+                match = _ASR_PROGRESS_RE.search(line)
+                if not match:
+                    return False
+                self.msg_queue.put_progress(
+                    ev='task_percent', key=_key,
+                    percent=_stage_percent('asr', int(match.group(1)) / 100.0),
+                )
+                return True
+
+            asr_proc, _unused = start_named_proc('crispasr', command, _on_asr_line)
             return_code = asr_proc.wait()
             stop_named_proc('crispasr')
             if return_code != 0:
@@ -4055,11 +5431,62 @@ class MainWorker(QObject):
             if not generated_srt.is_file() or generated_srt.stat().st_size == 0:
                 raise RuntimeError('CrispASR did not produce a non-empty SRT file')
             shutil.copyfile(generated_srt, intermediate_srt)
+            # CrispASR 的字节级分词偶尔会在字符中间停下，留下半个 UTF-8 序列。
+            # 这里就地修成合法 UTF-8，后续任何读取都不会再踩 gb18030 回退。
+            if rewrite_as_utf8(intermediate_srt):
+                self.msg_queue.put(
+                    "detail",
+                    _('status_srt_encoding_repaired', file=os.path.basename(intermediate_srt)),
+                )
             make_prompt(intermediate_srt, json_path)
         finally:
             stop_named_proc('crispasr')
             shutil.rmtree(work_dir, ignore_errors=True)
             # Keep the SRT until its caller has exported/merged the subtitles.
+
+    def _release_translation_model_for_asr(self, asr_model_file, aligner_file):
+        """ASR 要上 GPU 之前，若显存不够就把常驻的翻译模型先撤走。
+
+        16 GB 卡上 Sakura q6k 一套（权重 + KV + 计算缓冲）实测就要 15.4 GB，
+        和 CrispASR（ASR 2.3 GB + 对齐模型 1.7 GB + 缓冲）根本塞不下。
+        显存够的机器（24 GB 以上）保持常驻，省掉每文件重载。
+        """
+        pool = getattr(self, '_translation_pool', None)
+        if pool is None:
+            return
+        try:
+            proc = pool._shared_local_model_proc
+        except Exception:
+            proc = None
+        if not proc or proc.poll() is not None:
+            return
+
+        total, free = _gpu_vram_mb()
+        if free is None:
+            return
+        # 实测（2026-12-12，RTX 4080S 16G）：带 --force-aligner 跑到对齐阶段时，
+        # CrispASR 峰值能到 12.4 GB（远不止权重 4 GB，对齐缓冲随词量涨）。
+        # 所以「能共存」的门槛按实测峰值定，而不是按权重大小估。
+        COEXIST_NEED_MB = 14000
+        need = max(COEXIST_NEED_MB, _model_mb(asr_model_file) + _model_mb(aligner_file) + 1300)
+        # 24 GB 以下一律分时驻留：16 GB 塞不下，20 GB 也只是勉强
+        small_card = total is not None and total < 24000
+        if not small_card and free >= need:
+            return
+
+        self._emit_status(_('status_vram_release_model', free=free, need=need))
+        try:
+            pool._stop_shared_local_model()
+        except Exception:
+            pass
+
+    def _ensure_vad_model(self, task_key=None):
+        """确保 VAD 权重就绪（保留为实例方法，便于其它流程复用）。"""
+        _ensure_vad_model_ready(
+            msg_queue=getattr(self, 'msg_queue', None),
+            emit_status=getattr(self, '_emit_status', None),
+            task_key=task_key,
+        )
 
     def _get_audio_duration(self, audio_file):
         """获取音频文件时长（秒）"""
@@ -4265,6 +5692,8 @@ class MainWorker(QObject):
             input_files = []
 
         os.makedirs('project/cache', exist_ok=True)
+        # 初始化任务进度面板：总任务数进全局进度条
+        self.msg_queue.put_progress(ev='batch', total=len(input_files))
 
         target_lang = self.master.target_lang.currentData() if hasattr(self.master, 'target_lang') else 'zh-cn'
         if need_translate:
@@ -4282,7 +5711,7 @@ class MainWorker(QObject):
         running_procs = {}
         proc_lock = threading.Lock()
 
-        def start_named_proc(proc_name, args):
+        def start_named_proc(proc_name, args, on_line=None):
             with proc_lock:
                 existing = running_procs.get(proc_name)
                 if existing and existing.poll() is None:
@@ -4292,7 +5721,7 @@ class MainWorker(QObject):
                     self._cleanup_process(existing)
                     running_procs.pop(proc_name, None)
 
-                new_proc = self._start_process(args, label=proc_name)
+                new_proc = self._start_process(args, label=proc_name, on_line=on_line)
                 running_procs[proc_name] = new_proc
                 return new_proc, False
 
@@ -4395,6 +5824,11 @@ class MainWorker(QObject):
                         break
 
             self._emit_status(_("status_processing_file", file=input_file, idx=idx+1, total=len(input_files)))
+            task_name = os.path.basename(input_file)
+            task_stem = task_name.rsplit('.', 1)[0] if '.' in task_name else task_name
+            self.msg_queue.put_progress(
+                ev='task_start', key=task_stem, name=task_name, state='prepare',
+            )
             current_output_dir = output_dir
             if use_input_dir:
                 current_output_dir = os.path.dirname(os.path.abspath(input_file)) or output_dir
@@ -4432,6 +5866,9 @@ class MainWorker(QObject):
             else:
                 # 音视频输入：提取音频 → 听写（如果已有srt则跳过）
                 if not enable_transcription:
+                    self.msg_queue.put_progress(
+                        ev='task_state', key=task_stem, name=task_name, state='skipped',
+                    )
                     continue
 
                 base_path = input_file.rsplit('.', 1)[0] if '.' in input_file else input_file
@@ -4441,6 +5878,9 @@ class MainWorker(QObject):
 
                 # 检测是否已有srt文件
                 if os.path.exists(existing_srt):
+                    self.msg_queue.put_progress(
+                        ev='task_state', key=task_stem, name=task_name, state='prepare',
+                    )
                     self._emit_status(_("status_existing_srt_found", file=existing_srt))
                     make_prompt(existing_srt, json_path)
 
@@ -4462,6 +5902,10 @@ class MainWorker(QObject):
 
                     if need_translate:
                         self._emit_status(_("status_submitting_translation"))
+                        self.msg_queue.put_progress(
+                            ev='task_state', key=task_stem, name=task_name,
+                            state='queued', percent=_stage_percent('queued'),
+                        )
                         tf = TranscribedFile(
                             base_path=base_path,
                             json_src=json_path,
@@ -4472,9 +5916,17 @@ class MainWorker(QObject):
                             orig_srt_path=os.path.abspath(existing_srt),
                         )
                         self._translation_pool.submit(tf)
+                    else:
+                        self.msg_queue.put_progress(
+                            ev='task_state', key=task_stem, name=task_name, state='done',
+                        )
                     continue
 
                 self._emit_status(_("status_extracting_audio"))
+                self.msg_queue.put_progress(
+                    ev='task_state', key=task_stem, name=task_name,
+                    state='extract', percent=_stage_percent('extract', 0),
+                )
                 ffmpeg_proc, _unused = start_named_proc(
                     'ffmpeg_extract',
                     [_FFMPEG, '-y', '-i', input_file, '-acodec', 'pcm_s16le', '-ac', '1', '-ar', '16000', wav_file]
@@ -4515,6 +5967,10 @@ class MainWorker(QObject):
 
                     # 对每个片段进行听写和翻译
                     segment_tfs = []  # 存储每个分段的 TranscribedFile
+                    self.msg_queue.put_progress(
+                        ev='task_state', key=task_stem, name=task_name,
+                        state='asr', percent=_stage_percent('asr', 0),
+                    )
                     for i, segment_file in enumerate(segment_files):
                         if self._stop_event.is_set():
                             break
@@ -4554,6 +6010,11 @@ class MainWorker(QObject):
                             self._translation_pool.submit(segment_tf)
                             segment_tfs.append(segment_tf)
 
+                        self.msg_queue.put_progress(
+                            ev='task_percent', key=task_stem,
+                            percent=_stage_percent('asr', (i + 1) / max(1, len(segment_files))),
+                        )
+
                     # 等待所有分段翻译完成
                     if need_translate:
                         original_segments = [segment[:-4] + '.srt' for segment in segment_files]
@@ -4567,6 +6028,9 @@ class MainWorker(QObject):
                     self._merge_segment_translations(segment_files, segment_tfs, base_path, json_path, current_output_dir, output_format, threshold_seconds)
 
                     self._emit_status(_("status_segment_done"))
+                    self.msg_queue.put_progress(
+                        ev='task_state', key=task_stem, name=task_name, state='done',
+                    )
 
                     # The full-resolution 16 kHz WAV is only used to create segments.
                     if os.path.exists(wav_file):
@@ -4577,6 +6041,10 @@ class MainWorker(QObject):
                 else:
                     # 正常流程（未启用分段）
                     self._emit_status(_("status_asr_in_progress"))
+                    self.msg_queue.put_progress(
+                        ev='task_state', key=task_stem, name=task_name,
+                        state='asr', percent=_stage_percent('asr', 0),
+                    )
                     self._process_single_audio(
                         wav_file,
                         asr_model_file,
@@ -4588,6 +6056,8 @@ class MainWorker(QObject):
                         start_named_proc,
                         stop_named_proc,
                         max_chars=asr_max_chars,
+                        task_key=task_stem,
+                        task_name=task_name,
                     )
 
                     # 生成原文 SRT/LRC 输出
@@ -4621,7 +6091,15 @@ class MainWorker(QObject):
                     )
 
             if need_translate and tf is not None:
+                self.msg_queue.put_progress(
+                    ev='task_state', key=task_stem, name=task_name,
+                    state='queued', percent=_stage_percent('queued'),
+                )
                 self._translation_pool.submit(tf)
+            elif tf is not None:
+                self.msg_queue.put_progress(
+                    ev='task_state', key=task_stem, name=task_name, state='done',
+                )
 
         # 发送哨兵，等待翻译线程结束。取消任务时直接进入停止清理，
         # 不再把取消误报为正常完成（也避免触发自动关机）。
@@ -4650,7 +6128,22 @@ class MainWorker(QObject):
 if __name__ == "__main__":
     os.makedirs('project/cache', exist_ok=True)
     QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling)
+    allow_multi_instance = _multi_instance_allowed()
+    if not allow_multi_instance:
+        # 弹窗要在 _() 之前切换好语言
+        saved_ui_language = _read_gui_setting('ui_language')
+        if saved_ui_language in ('zh', 'en', 'ja'):
+            set_language(saved_ui_language)
+    instance_handle = None if allow_multi_instance else _try_acquire_single_instance()
     app = QApplication(sys.argv)
+    if not allow_multi_instance and instance_handle is None:
+        # 默认单实例：已有窗口在跑时直接提示并退出（勾选「允许多开」后不再拦）
+        QMessageBox.information(
+            None,
+            _('single_instance_title'),
+            _('single_instance_message'),
+        )
+        sys.exit(0)
     main_window = MainWindow()
     main_window.show()
     sys.exit(app.exec_())
